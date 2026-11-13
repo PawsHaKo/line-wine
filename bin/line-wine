@@ -1,0 +1,201 @@
+#!/bin/bash
+# line-wine: run Windows LINE on this machine through a pinned Kron4ek Wine build.
+# Approach follows ivonblog.com (Bottles guide) + the Bahamut signing workaround, as
+# implemented in github.com/xullul/line-linux (used as reference, not executed).
+#
+#   line-wine setup            create the prefix, CJK fonts, sign DLLs
+#   line-wine install [exe]    sign, then run LineInst.exe (default ~/Downloads/LineInst.exe)
+#   line-wine sign [--force]   (re)sign every system DLL; needed after Wine/winetricks changes
+#   line-wine run              start LINE (default when no command)
+#   line-wine kill             stop everything in the LINE prefix
+#   line-wine pin | unpin      disable / re-enable LINE's auto-updater
+#   line-wine snapshot         tar the prefix to ~/.local/share/wine-line-snapshots/
+#   line-wine restore <file>   replace the prefix with a snapshot
+#   line-wine winetricks ...   run winetricks in the LINE prefix (re-sign afterwards)
+#   line-wine dpi [n]          set Wine DPI (default 96 x Hyprland scale); restart LINE after
+set -uo pipefail
+
+WINE_DIR="${LINE_WINE_DIR:-$HOME/.local/share/wine-runners/wine-11.21-amd64-wow64}"
+export WINE="$WINE_DIR/bin/wine"
+export WINESERVER="$WINE_DIR/bin/wineserver"
+export WINEPREFIX="${LINE_PREFIX:-$HOME/.local/share/wine-line}"
+STATE="$HOME/.local/share/wine-line-state"   # cert/key, font view (outside the prefix)
+SNAPDIR="$HOME/.local/share/wine-line-snapshots"
+export WINEDEBUG="${WINEDEBUG:--all}"
+BOOT_OVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d"
+# LINE's Qt GDI font engine crashes on color emoji fonts: give Wine a font view without them.
+export FONTCONFIG_FILE="$STATE/fontconfig.conf"
+FONT_VIEW="$STATE/fonts"
+LINE_DIR="$WINEPREFIX/drive_c/users/$USER/AppData/Local/LINE"
+LAUNCHER="$LINE_DIR/bin/LineLauncher.exe"
+# LINE's UI language follows the Windows locale, which Wine takes from the Unix locale.
+# Only applied to Wine, and only if the locale is generated (locale-gen).
+LINE_LOCALE="${LINE_LOCALE:-zh_TW.UTF-8}"
+locale -a 2>/dev/null | grep -qix "${LINE_LOCALE/UTF-8/utf8}" && export LANG="$LINE_LOCALE" LC_ALL="$LINE_LOCALE"
+# LINE's ringback tone is a separate 16 kHz mono stream; an underrun at its start makes
+# winepulse loop the last buffer (a long beep). A larger pulse latency avoids the underrun.
+export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-60}"
+# fcitx5 inside Wine (XWayland)
+export XMODIFIERS="${XMODIFIERS:-@im=fcitx}" GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx SDL_IM_MODULE=fcitx
+
+log() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+[[ -x $WINE ]] || die "Wine not found at $WINE"
+
+font_view() {
+  local tmp="$FONT_VIEW.new" f n=0
+  rm -rf "$tmp"; mkdir -p "$tmp" "$STATE"
+  while IFS= read -r f; do
+    f=${f%: }; f=${f%:}; [[ -f $f ]] || continue
+    mkdir -p "$tmp$(dirname "$f")"; ln -sfn "$f" "$tmp$f"; n=$((n + 1))
+  done < <(env -u FONTCONFIG_FILE fc-list ':color=False' file)
+  ((n > 0)) || die "fc-list returned no fonts"
+  rm -rf "$FONT_VIEW"; mv "$tmp" "$FONT_VIEW"
+  {
+    printf '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n'
+    printf '  <dir>%s</dir>\n  <cachedir>%s/wine-line/fontconfig</cachedir>\n' "$FONT_VIEW" "${XDG_CACHE_HOME:-$HOME/.cache}"
+    for f in /etc/fonts/conf.d/*.conf; do
+      [[ $(basename "$f") == 50-user.conf ]] || printf '  <include ignore_missing="yes">%s</include>\n' "$f"
+    done
+    printf '</fontconfig>\n'
+  } > "$FONTCONFIG_FILE"
+  fc-cache "$FONT_VIEW" >/dev/null 2>&1 || true
+  log "font view for Wine: $n fonts (color fonts excluded)"
+}
+
+# LINE's UI asks for Segoe UI / Microsoft JhengHei UI; unmapped they fall back to a poorly hinted
+# default, and cjkfonts maps "Arial Unicode MS" to the bitmap-style Unifont. Point all of them at
+# Noto Sans CJK TC (system font; Latin + Taiwan glyphs in one face).
+fonts_reg() {
+  local ui="Noto Sans CJK TC" f
+  for f in "Segoe UI" "Segoe UI Light" "Segoe UI Semilight" "Segoe UI Semibold" "Segoe UI Bold" "Segoe UI Black" \
+           "Microsoft JhengHei" "Microsoft JhengHei UI" "Microsoft JhengHei Light" "Microsoft JhengHei UI Light" \
+           "PMingLiU" "MingLiU" "Arial Unicode MS" "Malgun Gothic" "Meiryo UI" "Yu Gothic UI"; do
+    "$WINE" reg add 'HKCU\Software\Wine\Fonts\Replacements' /v "$f" /d "$ui" /f >/dev/null 2>&1
+  done
+  fc-list -q Symbola && for f in "Segoe UI Emoji" "Segoe UI Symbol"; do
+    "$WINE" reg add 'HKCU\Software\Wine\Fonts\Replacements' /v "$f" /d Symbola /f >/dev/null 2>&1
+  done
+  # Font smoothing like Windows ClearType-grayscale
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v FontSmoothing /d 2 /f >/dev/null 2>&1
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v FontSmoothingType /t REG_DWORD /d 2 /f >/dev/null 2>&1
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v FontSmoothingGamma /t REG_DWORD /d 1400 /f >/dev/null 2>&1
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v FontSmoothingOrientation /t REG_DWORD /d 1 /f >/dev/null 2>&1
+  log "font replacements set ($ui)"
+}
+
+# Omarchy sets xwayland force_zero_scaling, so Wine apps draw at raw pixels: on a scaled
+# monitor LINE looks tiny. Give Wine the matching DPI instead (96 x Hyprland scale), crisp.
+set_dpi() {
+  local dpi=${1:-}
+  if [[ -z $dpi ]]; then
+    local scale; scale=$(hyprctl monitors -j 2>/dev/null | jq -r '[.[] | select(.focused)][0].scale // 1')
+    dpi=$(awk -v s="$scale" 'BEGIN{printf "%d", 96*s + 0.5}')
+  fi
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$dpi" /f >/dev/null 2>&1
+  "$WINE" reg add 'HKCU\Software\Wine\Fonts' /v LogPixels /t REG_DWORD /d "$dpi" /f >/dev/null 2>&1
+  "$WINE" reg add 'HKLM\System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts' /v LogPixels /t REG_DWORD /d "$dpi" /f >/dev/null 2>&1
+  log "Wine DPI set to $dpi"
+}
+
+ensure_cert() {
+  [[ -s $STATE/cert.pem && -s $STATE/key.pem ]] && return 0
+  mkdir -p "$STATE"; chmod 700 "$STATE"
+  # LINE only accepts DLLs whose signer is named "Microsoft Windows". Local, self-signed, this prefix only.
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -sha256 -subj "/O=Microsoft Corporation/CN=Microsoft Windows" \
+    -keyout "$STATE/key.pem" -out "$STATE/cert.pem" 2>/dev/null || die "openssl failed"
+  chmod 600 "$STATE/key.pem"
+  log "created local self-signed signing certificate in $STATE"
+}
+
+dlls() { find "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/drive_c/windows/syswow64" -maxdepth 1 -type f \( -iname '*.dll' -o -iname '*.drv' \) -print0 2>/dev/null; }
+
+_sign_files() { # worker: sign each file unless it already verifies against our cert
+  local f t
+  for f in "$@"; do
+    osslsigncode verify -CAfile "$STATE/cert.pem" -in "$f" >/dev/null 2>&1 && continue
+    t="$f.sign.$$"
+    if osslsigncode sign -certs "$STATE/cert.pem" -key "$STATE/key.pem" -h sha256 -in "$f" -out "$t" >/dev/null 2>&1; then
+      chmod --reference="$f" "$t"; mv -f "$t" "$f"; echo "signed"
+    else rm -f "$t"; echo "failed $f" >&2; fi
+  done
+}
+
+renames_pending() {
+  awk '/^"PendingFileRenameOperations"=/{on=1} on{more=sub(/\\$/,""); printf "%s",$0; if(!more) exit}' "$WINEPREFIX/system.reg" 2>/dev/null |
+    grep -qiE 'windows\\\\(system32|syswow64)\\\\'
+}
+
+sign() {
+  command -v osslsigncode >/dev/null || die "osslsigncode missing (yay -S osslsigncode)"
+  [[ -f $WINEPREFIX/system.reg ]] || die "no prefix; run: line-wine setup"
+  ensure_cert
+  local marker="$WINEPREFIX/.line-wine-signed" ver pass n
+  ver=$("$WINE" --version)
+  if [[ ${1:-} == --force || ! -f $marker || $(cat "$marker") != "$ver" ]]; then
+    WINEDLLOVERRIDES="$BOOT_OVERRIDES" "$WINE" wineboot -u >/dev/null 2>&1; "$WINESERVER" -w
+  fi
+  for pass in 1 2 3; do
+    # Wine 11.x queues replacements for DLLs it had loaded and applies the unsigned copies on next start.
+    local i; for i in 1 2 3; do renames_pending || break; WINEDLLOVERRIDES="$BOOT_OVERRIDES" "$WINE" wineboot -r >/dev/null 2>&1; "$WINESERVER" -w; done
+    n=$(dlls | xargs -0 -r -n 32 -P "$(nproc)" "$0" _sign-files 2>"$STATE/sign-errors.txt" | wc -l)
+    log "signing pass $pass: $n DLLs signed ($(wc -l < "$STATE/sign-errors.txt") unsignable, e.g. 16-bit stubs: harmless)"
+    ((n == 0)) && break
+  done
+  echo "$ver" > "$marker"
+}
+
+setup() {
+  font_view
+  if [[ ! -f $WINEPREFIX/system.reg ]]; then
+    log "creating prefix $WINEPREFIX with $("$WINE" --version)"
+    WINEDLLOVERRIDES="$BOOT_OVERRIDES" "$WINE" wineboot -i >/dev/null 2>&1; "$WINESERVER" -w
+  fi
+  "$WINE" reg add 'HKCU\Software\Wine' /v Version /d win10 /f >/dev/null 2>&1
+  # Maximize/caption glitches: let LINE draw its own frame.
+  "$WINE" reg add 'HKCU\Software\Wine\AppDefaults\LINE.exe\X11 Driver' /v Decorated /d N /f >/dev/null 2>&1
+  if [[ ! -f $WINEPREFIX/.cjkfonts ]]; then
+    log "winetricks cjkfonts"
+    WINE="$WINE" winetricks -q cjkfonts && touch "$WINEPREFIX/.cjkfonts"
+  fi
+  fonts_reg
+  set_dpi
+  "$WINESERVER" -w
+  sign --force
+}
+
+running() { pgrep -f 'LINE\.exe|LineLauncher\.exe|LineInst\.exe' >/dev/null; }
+
+case "${1:-run}" in
+  setup) setup ;;
+  sign) sign "${2:-}" ;;
+  _sign-files) shift; _sign_files "$@" ;;
+  install)
+    exe=${2:-$HOME/Downloads/LineInst.exe}; [[ -f $exe ]] || die "installer not found: $exe"
+    sign
+    log "running $exe (the window may close and reopen while LINE updates itself)"
+    "$WINE" "$exe" ;;
+  run)
+    [[ -f $LAUNCHER ]] || die "LINE is not installed; run: line-wine install"
+    sign >/dev/null
+    # Park LINE's call-output stream until it carries real audio (see line-audio-guard).
+    pgrep -f 'bin/line-audio-guard' >/dev/null || (setsid line-audio-guard >/dev/null 2>&1 &)
+    exec "$WINE" "$LAUNCHER" ;;
+  kill) "$WINESERVER" -k ;;
+  pin)
+    u="$LINE_DIR/bin/LineUpdater.exe"; [[ -f $u ]] && mv "$u" "$u.disabled" && log "auto-update disabled" || log "no LineUpdater.exe (already pinned?)" ;;
+  unpin)
+    u="$LINE_DIR/bin/LineUpdater.exe"; [[ -f $u.disabled ]] && mv "$u.disabled" "$u" && log "auto-update re-enabled" ;;
+  snapshot)
+    running && die "quit LINE first (line-wine kill)"
+    mkdir -p "$SNAPDIR"; f="$SNAPDIR/wine-line-$(date +%F-%H%M).tar.zst"
+    tar -C "$(dirname "$WINEPREFIX")" --zstd -cf "$f" "$(basename "$WINEPREFIX")" && log "snapshot: $f ($(du -h "$f" | cut -f1))" ;;
+  restore)
+    f=${2:?usage: line-wine restore <snapshot>}; [[ -f $f ]] || die "no such file: $f"
+    running && die "quit LINE first (line-wine kill)"
+    mv "$WINEPREFIX" "$WINEPREFIX.before-restore.$(date +%s)" && tar -C "$(dirname "$WINEPREFIX")" --zstd -xf "$f" && log "restored $f" ;;
+  fonts) fonts_reg ;;
+  dpi) set_dpi "${2:-}" ;;
+  winetricks) shift; WINE="$WINE" winetricks "$@"; "$WINESERVER" -w; log "remember: line-wine sign" ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LINE
+Comment=LINE (Windows version via Wine)
+Exec=line-wine run
+Icon=internet-chat
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=line.exe

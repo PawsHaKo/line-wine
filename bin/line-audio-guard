@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""line-audio-guard: stop LINE-under-Wine's long loud beep while an outgoing call rings.
+
+Evidence (2026-11-12, recorded per stream, Wine 11.21 and 11.0 alike): while an outgoing
+call rings, LineCall.exe has two playback streams:
+  * a 16 kHz mono s16 stream: the ringback melody (698/988/1176/784 Hz), always fine;
+  * a 48 kHz float stream: the call audio. During ringing it should be silence, but
+    sometimes it is ~10 s of samples pinned at full scale = the long loud beep.
+After the call connects the ringback stream goes away and the float stream is normal.
+(An earlier version judged the float stream by its content; it released the stream after
+a quiet start and the garbage that followed got through.)
+
+Rule: while any LineCall 16 kHz mono stream exists (ringing), every LineCall float stream
+is parked on a null sink ("LINE-quarantine"). A new LineCall float stream is parked at
+once and held HOLD_S waiting for the ringback (it shows up ~0.25 s later); with no
+ringback (incoming call) it is released. When the ringback ends, the call stream goes
+back to the default sink.
+
+Started by `line-wine run`; exits when LINE exits. Log: ~/.local/share/wine-line-state/audio-guard.log
+"""
+import json, os, re, signal, subprocess, threading, time
+
+STATE = os.path.expanduser("~/.local/share/wine-line-state")
+LOG = os.path.join(STATE, "audio-guard.log")
+QSINK = "line_quarantine"
+HOLD_S = 1.5
+RINGBACK_SPEC = "s16le 1ch 16000Hz"
+CALL_APP = re.compile(os.environ.get("LINE_GUARD_CALL_RE", r"^linecall"), re.I)
+RELEASE_SINK = os.environ.get("LINE_GUARD_RELEASE_SINK", "@DEFAULT_SINK@")
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%F %T ") + msg + "\n")
+
+def sh(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+def line_running():
+    for pid in sh("pgrep", "-x", "wineserver").split():
+        return True
+    return False
+
+def ensure_qsink():
+    if QSINK not in sh("pactl", "list", "short", "sinks"):
+        sh("pactl", "load-module", "module-null-sink", f"sink_name={QSINK}",
+           "sink_properties=device.description=LINE-quarantine")
+    for l in sh("pactl", "list", "short", "sinks").splitlines():
+        f = l.split("\t")
+        if len(f) > 1 and f[1] == QSINK:
+            return int(f[0])
+
+def sink_inputs():
+    try:
+        return json.loads(sh("pactl", "-f", "json", "list", "sink-inputs") or "[]")
+    except json.JSONDecodeError:
+        return []
+
+class Guard:
+    def __init__(self):
+        self.qsink_id = ensure_qsink()
+        self.first_seen = {}      # call stream index -> time first seen
+        self.lock = threading.Lock()
+
+    def evaluate(self):
+        with self.lock:
+            calls = [s for s in sink_inputs() if CALL_APP.match(s["properties"].get("application.name", ""))]
+            ringing = any(s["sample_specification"] == RINGBACK_SPEC for s in calls)
+            now, live = time.time(), set()
+            for s in calls:
+                if not s["sample_specification"].startswith("float32le"):
+                    continue
+                idx = s["index"]; live.add(idx)
+                if idx not in self.first_seen:
+                    self.first_seen[idx] = now
+                    log(f"#{idx} {s['properties'].get('application.name')}: new call stream")
+                want_q = ringing or now - self.first_seen[idx] < HOLD_S
+                in_q = s["sink"] == self.qsink_id
+                if want_q and not in_q:
+                    sh("pactl", "move-sink-input", str(idx), QSINK)
+                    log(f"#{idx}: parked ({'ringing' if ringing else 'waiting for ringback'})")
+                elif not want_q and in_q:
+                    sh("pactl", "move-sink-input", str(idx), RELEASE_SINK)
+                    log(f"#{idx}: released to speakers")
+            for idx in list(self.first_seen):
+                if idx not in live:
+                    del self.first_seen[idx]
+
+    def ticker(self):
+        # Re-check while a new stream's hold time runs out (no pactl event marks that moment).
+        while True:
+            time.sleep(0.25)
+            with self.lock:
+                pending = any(time.time() - t < HOLD_S + 0.5 for t in self.first_seen.values())
+            if pending:
+                self.evaluate()
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    g = Guard()
+    log("guard started (ringback rule)")
+    threading.Thread(target=g.ticker, daemon=True).start()
+    sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+    def stop(*_):  # don't leave an orphaned `pactl subscribe` behind when killed
+        sub.kill()
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    g.evaluate()
+    last_check = time.time()
+    for line in sub.stdout:
+        if "sink-input" in line and ("'new'" in line or "'remove'" in line):
+            g.evaluate()
+        if time.time() - last_check > 5:
+            last_check = time.time()
+            if not os.environ.get("LINE_GUARD_TEST") and not line_running():
+                break
+    sub.kill()
+    for s in sink_inputs():  # never leave anything parked behind
+        if s["sink"] == g.qsink_id:
+            sh("pactl", "move-sink-input", str(s["index"]), RELEASE_SINK)
+    log("LINE gone, guard exiting")
+
+if __name__ == "__main__":
+    main()

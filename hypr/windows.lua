@@ -14,6 +14,32 @@ o.window({ class = "^explorer\\.exe$", title = "^$" }, { workspace = "special:wi
 -- untitled window from the floating-mode open rule.
 o.window({ class = "^line\\.exe$", title = "^$" }, { workspace = "special:wine-tray silent", no_initial_focus = true, no_focus = true })
 
+-- That rule also catches LINE's real dialogs: the Save As / Open file dialog maps untitled too, with
+-- the same class and type as the shadows. Window rules can't see X size hints, but parked windows
+-- keep their own size (the floating-mode resize no longer matches them), so tell them apart by
+-- size: shadows are at most 17 device px (~11 px) thick, dialogs are far bigger. Bring those back
+-- to the current workspace, focusable, and focus them.
+local LINE_SHADOW_MAX = 40
+hl.on("window.open", function(window)
+  if window.class ~= "line.exe" or window.title ~= "" then
+    return
+  end
+  local ws, size = window.workspace, window.size
+  if not ws or ws.name ~= "special:wine-tray" or not size then
+    return
+  end
+  if size.x <= LINE_SHADOW_MAX or size.y <= LINE_SHADOW_MAX then
+    return
+  end
+  local target = hl.get_active_workspace()
+  if not target or target.special then
+    return
+  end
+  hl.dispatch(hl.dsp.window.move({ workspace = tostring(target.id), window = window }))
+  hl.dispatch(hl.dsp.window.set_prop({ window = window, prop = "no_focus", value = "0" }))
+  hl.dispatch(hl.dsp.focus({ window = window }))
+end)
+
 -- fcitx5's candidate popup for X11/XWayland apps (Wine LINE etc.) is an ordinary X window titled
 -- "Fcitx5 Input Window", class "fcitx\0fcit" (malformed). A title rule did not take effect (likely
 -- the title is set after mapping), so match the class prefix. Unruled it gets tiled

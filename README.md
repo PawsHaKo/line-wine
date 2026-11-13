@@ -19,7 +19,7 @@ Files in this repo:
 |---|---|---|
 | `bin/line-wine` | `~/.local/bin/` | Manager script: setup, install, sign, run, kill, pin, snapshot, fonts, dpi |
 | `bin/line-audio-guard` | `~/.local/bin/` | Mutes LINE's broken call stream while an outgoing call rings (see pitfall 9) |
-| `hypr/windows.lua` | `~/.config/hypr/windows.lua` (merge if it exists) | Window rules: Wine tray, LINE shadow windows, fcitx5 X11 popup |
+| `hypr/windows.lua` | `~/.config/hypr/windows.lua` (merge if it exists) | Window rules: Wine tray, LINE shadow windows (and rescuing file dialogs), fcitx5 X11 popup |
 | `applications/line-wine.desktop` | `~/.local/share/applications/` | Launcher entry (set `Exec=` to the absolute path of `line-wine`) |
 | `systemd/omarchy-fcitx5.service.d/xft-dpi.conf` | `~/.config/systemd/user/omarchy-fcitx5.service.d/` | Makes fcitx5's candidate popup readable in X11 apps on a scaled monitor |
 
@@ -195,7 +195,16 @@ nobody removes it by accident.
     `line.exe` window and *every* untitled window from floating-mode workspaces. If some LINE popup ever
     fails to appear, suspect this rule first.
 
-12. **Links open in the "wrong" browser.**
+12. **"Save as" on a shared file does nothing.**
+    LINE's Save As / Open file dialog also maps untitled, with the same class and window type as the
+    shadows. The rule in pitfall 11 therefore parked it on the hidden workspace. Window rules can't
+    see X size hints, but a parked window keeps its own size, and shadows are at most ~11 px thick.
+    → A `hl.on("window.open")` handler in `hypr/windows.lua` brings any untitled line.exe window
+    larger than 40 px on both sides back to the active workspace, clears `no_focus` with
+    `hl.dsp.window.set_prop`, and focuses it. (On a hyprlang `hyprland.conf` setup there is no
+    equivalent hook; use a small `socket2` event listener instead.)
+
+13. **Links open in the "wrong" browser.**
     Wine passes URLs to `winebrowser`, then `xdg-open`, which uses the system default browser. Fix the
     system default (`omarchy default browser <name>`), not Wine.
 

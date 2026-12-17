@@ -40,6 +40,33 @@ hl.on("window.open", function(window)
   hl.dispatch(hl.dsp.focus({ window = window }))
 end)
 
+-- The open rule only parks shadows when they first map. When LINE later moves or re-lays out its
+-- window to another workspace, the shadows can stay behind on the old one as thin vertical and
+-- horizontal lines with nothing under them. After window events, sweep
+-- any thin untitled line.exe window that is not on a special workspace back to the tray. Only thin
+-- ones (<= LINE_SHADOW_MAX on a side), so real dialogs rescued above are left alone.
+local line_sweep_pending = false
+local function park_line_shadows()
+  line_sweep_pending = false
+  for _, w in ipairs(hl.get_windows({ class = "line.exe" }) or {}) do
+    local ws, size = w.workspace, w.size
+    if w.class == "line.exe" and w.title == "" and ws and not ws.special and size
+      and (size.x <= LINE_SHADOW_MAX or size.y <= LINE_SHADOW_MAX) then
+      hl.dispatch(hl.dsp.window.move({ workspace = "special:wine-tray", window = "address:" .. w.address, follow = false }))
+    end
+  end
+end
+local function schedule_line_sweep()
+  if line_sweep_pending then
+    return
+  end
+  line_sweep_pending = true
+  hl.timer(park_line_shadows, { timeout = 200, type = "oneshot" })
+end
+for _, ev in ipairs({ "window.open", "window.move_to_workspace", "window.active", "workspace.active" }) do
+  hl.on(ev, schedule_line_sweep)
+end
+
 -- fcitx5's candidate popup for X11/XWayland apps (Wine LINE etc.) is an ordinary X window titled
 -- "Fcitx5 Input Window", class "fcitx\0fcit" (malformed). A title rule did not take effect (likely
 -- the title is set after mapping), so match the class prefix. Unruled it gets tiled

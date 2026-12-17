@@ -190,7 +190,10 @@ nobody removes it by accident.
     LINE window). Under XWayland they show up black. On an Omarchy **floating-mode workspace**, the mode's
     open rule also resizes each of them to 1100×760, so they bury LINE.
     → Rule: `class ^line\.exe$, title ^$` goes to `special:wine-tray silent`. After LINE moves, the
-    strips may come back at their true thin size, which is harmless.
+    strips may come back at their true thin size, and when LINE goes to another workspace they can
+    stay behind on the old one as stray thin lines. A handler in `hypr/windows.lua` sweeps them up:
+    on window open, move, focus and workspace-switch events, any untitled line.exe window at most
+    40 px thick on a normal workspace is moved back to `special:wine-tray`.
     **Don't add `float = true` to that rule.** Omarchy's `o.window` would then exclude *every*
     `line.exe` window and *every* untitled window from floating-mode workspaces. If some LINE popup ever
     fails to appear, suspect this rule first.
